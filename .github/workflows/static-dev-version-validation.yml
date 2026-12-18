@@ -1,0 +1,143 @@
+name: Static dev version validation
+
+on:
+  push:
+    branches: [jennypng-static-project-dev-version-validation]
+
+permissions:
+  contents: read
+
+jobs:
+  tools-tests-and-black:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.13"
+      - uses: ./.github/actions/configure-package-indexes
+      - name: Install tools and Black
+        run: python -m pip install -e 'eng/tools/azure-sdk-tools[ghtools,conda]' black==24.4.0
+      - name: Run tools tests
+        working-directory: eng/tools/azure-sdk-tools
+        run: python -m pytest ./tests
+      - name: Run the CI Black check
+        if: ${{ !cancelled() }}
+        run: black --check --config eng/black-pyproject.toml eng/tools/azure-sdk-tools --exclude 'templates'
+
+  maturin-dev-metadata:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.13"
+      - name: Set up tools and maturin
+        run: |
+          python -m pip install -e eng/tools/azure-sdk-tools maturin==1.15.0
+          rustc --version
+          maturin --version
+      - name: Compare artifacts before and after the fix
+        run: |
+          set -euxo pipefail
+          tools="$PWD/eng/tools/azure-sdk-tools"
+          scratch="$(mktemp -d "$RUNNER_TEMP/static-dev-version.XXXXXX")"
+          mkdir "$scratch/base"
+          git archive HEAD~2 eng/tools/azure-sdk-tools/ci_tools | tar -xf - -C "$scratch/base"
+          python - "$scratch" "$tools" <<'PY'
+          import email
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tarfile
+          import zipfile
+
+          scratch, tools = map(Path, sys.argv[1:])
+          old, dev = "1.2.3", "1.2.3a20261218001"
+
+          def compare(label, source, expected_metadata):
+              root = scratch / label
+              pkg = root / "azure-version-smoke"
+              module = pkg / "python" / "version_smoke"
+              module.mkdir(parents=True)
+              (module / "__init__.py").write_text("from ._version import VERSION as __version__\n")
+              (module / "_version.py").write_text(f'VERSION = "{old}"\n')
+              (pkg / "pyproject.toml").write_text(f'''\
+          [build-system]
+          requires = ["maturin==1.15.0"]
+          build-backend = "maturin"
+          [project]
+          name = "azure-version-smoke"
+          version = "{old}"
+          requires-python = ">=3.9"
+          dependencies = []
+          [tool.maturin]
+          python-source = "python"
+          module-name = "version_smoke._native"
+          ''')
+              (pkg / "Cargo.toml").write_text('''\
+          [package]
+          name = "version-smoke"
+          version = "0.1.0"
+          edition = "2021"
+          [lib]
+          name = "_native"
+          path = "lib.rs"
+          crate-type = ["cdylib"]
+          [dependencies]
+          pyo3 = { version = "=0.23.5", features = ["extension-module"] }
+          ''')
+              (pkg / "lib.rs").write_text('''\
+          use pyo3::prelude::*;
+
+          #[pymodule]
+          fn _native(_module: &Bound<'_, PyModule>) -> PyResult<()> {
+              Ok(())
+          }
+          ''')
+              env = dict(os.environ, PYTHONPATH=str(source))
+              subprocess.run(
+                  [sys.executable, "-m", "ci_tools.versioning.version_set_dev",
+                   "azure-version-smoke", "--repo", str(root), "--build-id", "20261218.1"],
+                  check=True, env=env,
+              )
+              parsed = subprocess.check_output(
+                  [sys.executable, "-c",
+                   "from ci_tools.parsing import ParsedSetup; import sys; print(ParsedSetup.from_path(sys.argv[1]).version)",
+                   str(pkg)],
+                  text=True, env=env,
+              ).strip()
+              dist = root / "dist"
+              subprocess.run(
+                  [sys.executable, "-m", "build", "--no-isolation", "--outdir", str(dist), str(pkg)],
+                  check=True,
+              )
+              wheel, = dist.glob("*.whl")
+              sdist, = dist.glob("*.tar.gz")
+              with zipfile.ZipFile(wheel) as archive:
+                  member, = (name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
+                  wheel_version = email.message_from_bytes(archive.read(member))["Version"]
+              with tarfile.open(sdist) as archive:
+                  member, = (member for member in archive.getmembers() if member.name.endswith("/PKG-INFO"))
+                  sdist_version = email.message_from_bytes(archive.extractfile(member).read())["Version"]
+              target = root / "installed"
+              subprocess.run(
+                  [sys.executable, "-m", "pip", "install", "--no-deps", "--target", str(target), str(wheel)],
+                  check=True,
+              )
+              runtime = subprocess.check_output(
+                  [sys.executable, "-c", "import version_smoke; print(version_smoke.__version__)"],
+                  cwd=root, env=dict(os.environ, PYTHONPATH=str(target)), text=True,
+              ).strip()
+              actual = {"parser": parsed, "wheel": wheel_version, "sdist": sdist_version, "runtime": runtime}
+              print(f"{label}: {actual}", flush=True)
+              assert actual == dict.fromkeys(("parser", "wheel", "sdist"), expected_metadata) | {"runtime": dev}
+
+          compare("baseline", scratch / "base" / "eng" / "tools" / "azure-sdk-tools", old)
+          compare("fixed", tools, dev)
+          PY
